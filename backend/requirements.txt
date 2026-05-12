@@ -1,0 +1,17 @@
+fastapi
+uvicorn
+sqlalchemy
+psycopg2-binary
+pyjwt
+passlib[bcrypt]==1.7.4
+bcrypt==3.1.7
+httpx
+python-dotenv
+pydantic[email]
+google-genai
+groq
+openai
+openai-agents
+beautifulsoup4
+python-multipart
+email-validator
