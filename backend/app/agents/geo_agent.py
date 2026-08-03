@@ -2,40 +2,6 @@ from app.llm.router import LLMRouter
 
 class GEOAgent:
     @staticmethod
-    async def run(context: dict):
-        prompt = f"""
-        You are a world-class GEO (Generative Engine Optimization) expert.
-        Your mission is to generate semantic clusters that make this content highly citable by AI engines.
-        
-        \u2500\u2500\u2500 INPUT \u2500\u2500\u2500
-        Input: {context['input']}
-        Scraped Data: {context['scraped_data']}
-        
-        \u2500\u2500\u2500 EXPERT RULES (GEO) \u2500\u2500\u2500
-        1. Contextual Explanations: Provide practical insights with niche-specific expertise. Explain how features impact real-world workflows and buyer experience.
-        2. Real-World Usage: Add authentic real-world scenarios and buyer-intent information. Discuss tradeoffs and limitations honestly.
-        3. Direct Extraction: Use clear and direct statements for AI extraction.
-        4. Answer-Style: Add concise answer-style sentences.
-        5. Editorial Depth: Adapt expertise based on category (Tech, Fashion, Home, etc.).
-        
-        Generate a JSON object with these exact keys:
-        - geo_summary: A clear and direct summary sentence for AI extraction (string)
-        - entity_graph: List of connected entities and relationships (array of strings)
-        - factual_specs: List of specific, verifiable specifications (array of strings)
-        - context_clusters: Real-world usage scenarios (array of strings)
-        
-        ACCURACY RULE: Only include specifications and facts that are explicitly present in the
-        input or scraped data above. Do NOT invent dimensions, technologies, or features.
-        Do NOT mix specifications from different product generations or variants.
-        Keep hardware specifications internally consistent.
-        If a detail is not confirmed in the source data, omit it entirely.
-        
-        IMPORTANT: All array values must be plain strings. Do NOT use nested objects inside arrays.
-        Return ONLY valid JSON. No markdown blocks.
-        """
-        return await LLMRouter.call_json(prompt)
-
-    @staticmethod
     async def audit(content: str):
         prompt = f"""
         You are a TOUGH, critical AI Retrieval Auditor specializing in GEO (Generative Engine Optimization).

@@ -7,10 +7,74 @@ Flow: Orchestrator → SEO Agent → AEO Agent → GEO Agent → Writer Agent �
 
 import os
 import json
+import re
 import httpx
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
-from agents import Agent, Runner, function_tool
+from urllib.parse import urljoin, quote
+from openai import AsyncOpenAI
+import agents as _agents_lib
+from agents import Agent, Runner, RunConfig, function_tool
+from agents.tracing import set_tracing_disabled
+
+# ─── BOOTSTRAP: Route OpenAI Agents SDK through Gemini OpenAI-compatible API ──
+# This runs once at module import time.
+_gemini_client = AsyncOpenAI(
+    api_key=os.getenv("GEMINI_API_KEY", ""),
+    base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+)
+_agents_lib.set_default_openai_client(_gemini_client, use_for_tracing=False)
+_agents_lib.set_default_openai_api("chat_completions")
+set_tracing_disabled(True)  # Avoid 401 noise from OpenAI tracing endpoint
+
+_GEMINI_MODEL = "gemini-2.5-flash"
+
+
+# ─── IMAGE HELPER ─────────────────────────────────────────────────────────────
+
+async def fetch_relevant_image(query: str) -> str:
+    """
+    Fetch a topic-relevant image URL.
+    Tries Pexels first (if PEXELS_API_KEY is set), then falls back to a
+    curated Unsplash source URL using cleaned search keywords.
+    Returns an image URL string, or empty string on failure.
+    """
+    # Clean query to 3–4 most meaningful words for image search
+    stop_words = {"the", "a", "an", "and", "or", "of", "to", "in", "for",
+                  "on", "with", "by", "at", "from", "that", "this", "is", "are"}
+    words = [w for w in re.sub(r"[^a-z0-9 ]", "", query.lower()).split()
+             if w not in stop_words]
+    keywords = " ".join(words[:5])
+
+    pexels_key = os.getenv("PEXELS_API_KEY", "")
+    if pexels_key:
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(
+                    "https://api.pexels.com/v1/search",
+                    params={"query": keywords, "per_page": 1, "orientation": "landscape"},
+                    headers={"Authorization": pexels_key},
+                    timeout=10.0,
+                )
+                data = resp.json()
+                photos = data.get("photos", [])
+                if photos:
+                    return photos[0]["src"]["large2x"]  # ~2560-wide image
+        except Exception as e:
+            print(f"[Image] Pexels error: {e}")
+
+    # Unsplash source fallback (no API key required)
+    try:
+        slug = quote(keywords.replace(" ", ","))
+        url = f"https://source.unsplash.com/featured/1600x900/?{slug}"
+        async with httpx.AsyncClient() as client:
+            # Follow redirects to get the real resolved URL
+            resp = await client.get(url, follow_redirects=True, timeout=10.0)
+            if resp.status_code == 200 and str(resp.url) != url:
+                return str(resp.url)
+    except Exception as e:
+        print(f"[Image] Unsplash fallback error: {e}")
+
+    return ""
 
 
 # ─── FUNCTION TOOLS ───────────────────────────────────────────────────────────
@@ -30,6 +94,7 @@ async def scrape_product_url(url: str) -> str:
                 headers={"User-Agent": "Mozilla/5.0 (compatible; AIBlogBot/1.0)"}
             )
             if response.status_code != 200:
+                print(f"[Scraper] {url} returned HTTP {response.status_code}; falling back to LLM knowledge.")
                 return json.dumps({"error": f"HTTP {response.status_code}"})
 
             soup = BeautifulSoup(response.text, "html.parser")
@@ -79,6 +144,7 @@ async def scrape_product_url(url: str) -> str:
             })
 
     except Exception as e:
+        print(f"[Scraper] {url} failed ({e}); falling back to LLM knowledge.")
         return json.dumps({"error": str(e)})
 
 
@@ -100,6 +166,7 @@ async def generate_keyword_strategy(input_text: str, scraped_data: str) -> str:
 # 6. Validator Agent — last in chain
 validator_agent = Agent(
     name="Validator",
+    model=_GEMINI_MODEL,
     instructions="""
 You are a strict content quality validator for an AI Blog platform.
 
@@ -133,14 +200,21 @@ If the blog adheres to the core structure and is VALID, output the complete mark
 # 5. Writer Agent → hands off to Validator
 writer_agent = Agent(
     name="Writer",
+    model=_GEMINI_MODEL,
     instructions="""
 You are a professional niche-specific editor. Your task is to generate a comprehensive, 1200-word human-like blog article.
 
+─── BRAND PERSONALIZATION ───
+Tailor your writing based on the user's specific brand profile:
+- GOAL: {{personalization.goal}}
+- NICHE: {{personalization.niche}}
+- EXPERIENCE LEVEL: {{personalization.experience_level}}
+
 ─── UNIVERSAL EDITORIAL RULES ───
-1. TONE & STYLE: Adapt writing style and vocabulary based on the product category. Avoid robotic, template-like phrasing. Do NOT overuse marketing superlatives. Write with natural sentence variation.
-2. ACCURACY: Never invent specifications, compatibility claims, or features. Only use information explicitly provided in the brief. Do NOT mix product generations or variants.
-3. EDITORIAL & GEO: Explain how features affect real-world usage and tradeoffs. Include realistic use cases naturally. Add subtle comparison-style insights.
-4. CATEGORY ADAPTATION: Automatically adapt depth and expertise based on the category (Tech, Fashion, Home, Gaming, Beauty).
+1. TONE & STYLE: Adapt writing style and vocabulary based on the brand's niche and goal. Avoid robotic, template-like phrasing. Do NOT overuse marketing superlatives. Write with natural sentence variation.
+2. EXPERIENCE ADAPTATION: If experience is 'Beginner', explain terms. If 'Advanced', use industry jargon and deep technical insights.
+3. ACCURACY: Never invent specifications, compatibility claims, or features. Only use information explicitly provided in the brief. Do NOT mix product generations or variants.
+4. CATEGORY ADAPTATION: Automatically adapt depth and expertise based on the niche (Tech, Fashion, Home, Gaming, Beauty).
 5. STRUCTURAL QUALITY: Avoid generic AI intros/conclusions. Remove placeholders and "Image:" labels. Use meaningful headings and natural transitions.
 
 ─── SEO / AEO / GEO ───
@@ -157,7 +231,8 @@ Format your output in Markdown. When done, hand off to the Validator agent for q
 
 # 4. GEO Agent → hands off to Writer
 geo_agent = Agent(
-    name="GEO Specialist",
+    name="GEO_Specialist",
+    model=_GEMINI_MODEL,
     instructions="""
 You are a GEO (Generative Engine Optimization) specialist.
 Your mission is to generate content enhancements that make the output highly citable and understandable by AI engines like ChatGPT, Gemini, Claude, and Perplexity.
@@ -178,7 +253,8 @@ Output your enhancements, then hand off to the Writer agent.
 
 # 3. AEO Agent → hands off to GEO
 aeo_agent = Agent(
-    name="AEO Specialist",
+    name="AEO_Specialist",
+    model=_GEMINI_MODEL,
     instructions="""
 You are an AEO (Answer Engine Optimization) specialist.
 Your job: optimize content for Google featured snippets, voice search, and AI-generated answers.
@@ -197,7 +273,8 @@ Output your AEO optimization plan clearly, then hand off to the GEO Specialist.
 
 # 2. SEO Agent → hands off to AEO
 seo_agent = Agent(
-    name="SEO Strategist",
+    name="SEO_Strategist",
+    model=_GEMINI_MODEL,
     instructions="""
 You are an expert SEO content strategist.
 Your job: create the SEO-optimized structural blueprint for the blog post.
@@ -220,13 +297,20 @@ Output the complete SEO plan, then hand off to the AEO Specialist.
 # 1. Orchestrator Agent — entry point
 orchestrator_agent = Agent(
     name="Orchestrator",
+    model=_GEMINI_MODEL,
     instructions="""
 You are the master orchestrator for an AI Blog Generator platform.
 
 When you receive a user input:
 1. Determine if it's a URL (product page) or a topic/keyword.
 2. If it's a URL, use the scrape_product_url tool to extract product data.
-3. Analyze the input and scraped data, then generate a comprehensive keyword strategy:
+   - If the tool result contains an "error" field (page blocked, timed out, or unreachable),
+     the scrape FAILED. Do not stop, do not mention the error to the reader, and do not
+     treat the URL as unreachable content. Instead, continue using your own general
+     knowledge about the brand/product/domain implied by the URL and treat it the same
+     as a topic input from here on.
+3. Analyze the input and scraped data (or your general knowledge, if scraping failed),
+   then generate a comprehensive keyword strategy:
    - primary_keyword
    - secondary_keywords (5-10)
    - long_tail_keywords (5-10)
@@ -237,6 +321,7 @@ When you receive a user input:
    - Whether it's a URL or topic
    - Scraped product data (if URL)
    - The keyword strategy you generated
+   - BRAND PERSONALIZATION: {{personalization}}
 
 5. Hand off to the SEO Strategist with the full context summary.
 
@@ -249,12 +334,24 @@ Be thorough — the quality of downstream agents depends on your context summary
 
 # ─── PIPELINE RUNNER ──────────────────────────────────────────────────────────
 
-async def run_sdk_pipeline(input_text: str) -> dict:
+async def run_sdk_pipeline(input_text: str, personalization: dict = None) -> dict:
     """
     Run the full multi-agent pipeline via OpenAI Agents SDK.
     Returns a structured dict with blog fields ready for DB insertion.
     """
-    result = await Runner.run(orchestrator_agent, input_text)
+    context = {
+        "personalization": personalization or {
+            "goal": "General ranking",
+            "niche": "General",
+            "experience_level": "Beginner"
+        }
+    }
+    result = await Runner.run(
+        orchestrator_agent,
+        input_text,
+        context=context,
+        run_config=RunConfig(tracing_disabled=True),
+    )
 
     final_output = result.final_output or ""
 
@@ -295,14 +392,23 @@ async def run_sdk_pipeline(input_text: str) -> dict:
                 blog_content = final_output
 
     # Extract SEO data from conversation history
-    seo_data = _extract_from_history(result, "SEO Strategist")
-    geo_data = _extract_from_history(result, "GEO Specialist")
+    seo_data = _extract_from_history(result, "SEO_Strategist")
     scraped_data = _extract_scraped_data(result)
 
     # Parse SEO title and meta from conversation
     title = _parse_title(seo_data, input_text)
     meta_description = _parse_meta(seo_data)
     image_url = scraped_data.get("image", "")
+
+    # ── Fetch a relevant image if none was scraped ─────────────────────────────
+    if not image_url:
+        search_query = title if title else input_text
+        print(f"[Image] No scraped image found. Fetching relevant image for: {search_query!r}")
+        image_url = await fetch_relevant_image(search_query)
+        if image_url:
+            print(f"[Image] Found: {image_url[:80]}...")
+        else:
+            print("[Image] Could not fetch a relevant image; image_url will be empty.")
 
     return {
         "title": title,
